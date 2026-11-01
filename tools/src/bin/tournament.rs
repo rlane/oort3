@@ -15,7 +15,7 @@ use oort_tools::process_pool::ProcessPool;
 use rand::RngExt;
 
 use skillratings::{
-    glicko2::{glicko2, Glicko2Config, Glicko2Rating},
+    glicko2::{glicko2_rating_period, Glicko2Config, Glicko2Rating},
     Outcomes,
 };
 use std::default::Default;
@@ -652,6 +652,7 @@ fn run_tournament(
     outcomes.sort_by_key(|x| (x.round, hash_seed(x.seed), &ais[x.ai_indices[0]].name, &ais[x.ai_indices[1]].name));
 
     let mut crashes = Vec::new();
+    let mut match_results: Vec<Vec<(Glicko2Rating, Outcomes)>> = vec![Vec::new(); ais.len()];
     for outcome in outcomes {
         let outcome_val = match outcome.outcome {
             Ok(outcome_val) => outcome_val,
@@ -672,9 +673,13 @@ fn run_tournament(
             outcome.round,
             outcome_val
         );
-        let (r0, r1) = glicko2(&ratings[i0], &ratings[i1], &outcome_val, &config);
-        ratings[i0] = r0;
-        ratings[i1] = r1;
+        match_results[i0].push((ratings[i1], outcome_val));
+        let reverse_outcome = match outcome_val {
+            Outcomes::WIN => Outcomes::LOSS,
+            Outcomes::LOSS => Outcomes::WIN,
+            Outcomes::DRAW => Outcomes::DRAW,
+        };
+        match_results[i1].push((ratings[i0], reverse_outcome));
 
         let increment = 1.0 / (2.0 * rounds as f64);
         if outcome_val == Outcomes::WIN {
@@ -686,6 +691,10 @@ fn run_tournament(
                 .entry((ais[i1].name.clone(), ais[i0].name.clone()))
                 .or_default() += increment;
         }
+    }
+
+    for (i, rating) in ratings.iter_mut().enumerate() {
+        *rating = glicko2_rating_period(rating, &match_results[i], &config);
     }
 
     let mut competitors: Vec<_> = ais
@@ -937,12 +946,25 @@ async fn cmd_write(
 mod tests {
     use super::*;
 
-    fn mock_run_simulation(_scenario_name: &str, _seed: u32, ais: &[&AI]) -> Result<Outcomes, String> {
+    fn mock_run_simulation(scenario_name: &str, seed: u32, ais: &[&AI]) -> Result<Outcomes, String> {
         let name0 = &ais[0].name;
         let name1 = &ais[1].name;
 
         if (name0 == "bot4" && name1 == "bot5") || (name0 == "bot5" && name1 == "bot4") {
             return Err("mock panic".to_string());
+        }
+
+        if scenario_name == "fighter_duel_variable" {
+            // Non-deterministic outcome for bot1 vs bot2 based on seed
+            if (name0 == "bot1" && name1 == "bot2") || (name0 == "bot2" && name1 == "bot1") {
+                let bot1_wins = seed % 3 != 0;
+                let outcome = if (name0 == "bot1" && bot1_wins) || (name0 == "bot2" && !bot1_wins) {
+                    Outcomes::WIN
+                } else {
+                    Outcomes::LOSS
+                };
+                return Ok(outcome);
+            }
         }
 
         let outcome = if name0 == "bot0" && name1 == "bot5" {
@@ -1070,6 +1092,71 @@ mod tests {
         }
     }
 
+    fn test_cache_consistency_with_seed_variance(pool: &ProcessPool<WorkerTask, WorkerResponse>, ais: &[AI]) {
+        let ai_hashes: Vec<String> = ais.iter().map(|ai| get_code_hash(&ai.source_code)).collect();
+        let secret_hash = get_code_hash("");
+
+        // 1. Totally uncached (cache is None)
+        let results_uncached_none = run_tournament(pool, "fighter_duel_variable", ais, 6, None, &ai_hashes, &secret_hash);
+
+        // 2. Initially empty cache (simulates all, populates cache)
+        let mut full_cache = IncrementalCache::default();
+        let results_uncached_empty = run_tournament(pool, "fighter_duel_variable", ais, 6, Some(&mut full_cache), &ai_hashes, &secret_hash);
+
+        // 3. Fully cached (uses populated cache)
+        let results_fully_cached = run_tournament(pool, "fighter_duel_variable", ais, 6, Some(&mut full_cache.clone()), &ai_hashes, &secret_hash);
+
+        // 4. Partially cached (uses populated cache for some, simulates others)
+        let mut partial_cache = full_cache.clone();
+        partial_cache.entries.truncate(15);
+        let results_partially_cached = run_tournament(pool, "fighter_duel_variable", ais, 6, Some(&mut partial_cache), &ai_hashes, &secret_hash);
+
+        // Verify that rankings are identical across all cases
+        let ranking_uncached_none: Vec<String> = results_uncached_none.competitors.iter().map(|c| c.username.clone()).collect();
+        let ranking_uncached_empty: Vec<String> = results_uncached_empty.competitors.iter().map(|c| c.username.clone()).collect();
+        let ranking_fully_cached: Vec<String> = results_fully_cached.competitors.iter().map(|c| c.username.clone()).collect();
+        let ranking_partially_cached: Vec<String> = results_partially_cached.competitors.iter().map(|c| c.username.clone()).collect();
+
+        assert_eq!(ranking_uncached_none, ranking_uncached_empty);
+        assert_eq!(ranking_uncached_none, ranking_fully_cached);
+        assert_eq!(ranking_uncached_none, ranking_partially_cached);
+
+        // Verify that Glicko-2 ratings are identical (within epsilon) across all cases
+        for i in 0..ais.len() {
+            let u = &results_uncached_none.competitors[i].username;
+            
+            let c_empty = results_uncached_empty.competitors.iter().find(|c| c.username == *u).unwrap();
+            let c_full = results_fully_cached.competitors.iter().find(|c| c.username == *u).unwrap();
+            let c_partial = results_partially_cached.competitors.iter().find(|c| c.username == *u).unwrap();
+
+            let r_none = results_uncached_none.competitors[i].rating;
+            let r_empty = c_empty.rating;
+            let r_full = c_full.rating;
+            let r_partial = c_partial.rating;
+
+            assert!((r_none - r_empty).abs() < 1e-9, "Rating mismatch for {}: uncached none ({}) vs uncached empty ({})", u, r_none, r_empty);
+            assert!((r_none - r_full).abs() < 1e-9, "Rating mismatch for {}: uncached none ({}) vs fully cached ({})", u, r_none, r_full);
+            assert!((r_none - r_partial).abs() < 1e-9, "Rating mismatch for {}: uncached none ({}) vs partially cached ({})", u, r_none, r_partial);
+        }
+    }
+
+    fn test_rating_period_monotonicity(pool: &ProcessPool<WorkerTask, WorkerResponse>, ais: &[AI]) {
+        let ai_hashes: Vec<String> = ais.iter().map(|ai| get_code_hash(&ai.source_code)).collect();
+        let secret_hash = get_code_hash("");
+        let results = run_tournament(pool, "fighter_duel", ais, 5, None, &ai_hashes, &secret_hash);
+
+        // bot0 won 100%, bot1 won next most, bot2 next, bot3 next
+        // Under rating period, bot0 > bot1 > bot2 > bot3
+        let r0 = results.competitors.iter().find(|c| c.username == "bot0").unwrap().rating;
+        let r1 = results.competitors.iter().find(|c| c.username == "bot1").unwrap().rating;
+        let r2 = results.competitors.iter().find(|c| c.username == "bot2").unwrap().rating;
+        let r3 = results.competitors.iter().find(|c| c.username == "bot3").unwrap().rating;
+
+        assert!(r0 > r1, "bot0 ({}) should have higher rating than bot1 ({})", r0, r1);
+        assert!(r1 > r2, "bot1 ({}) should have higher rating than bot2 ({})", r1, r2);
+        assert!(r2 > r3, "bot2 ({}) should have higher rating than bot3 ({})", r2, r3);
+    }
+
     pub fn run_all_tests() -> anyhow::Result<()> {
         let names = vec![
             "bot0".to_string(),
@@ -1116,6 +1203,14 @@ mod tests {
         println!("Running test_cache_consistency...");
         test_cache_consistency(&pool, &ais);
         println!("test_cache_consistency passed.");
+
+        println!("Running test_cache_consistency_with_seed_variance...");
+        test_cache_consistency_with_seed_variance(&pool, &ais);
+        println!("test_cache_consistency_with_seed_variance passed.");
+
+        println!("Running test_rating_period_monotonicity...");
+        test_rating_period_monotonicity(&pool, &ais);
+        println!("test_rating_period_monotonicity passed.");
 
         Ok(())
     }
