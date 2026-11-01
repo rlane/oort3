@@ -5,6 +5,7 @@ use clap::Parser as _;
 use indicatif::{MultiProgress, ProgressBar};
 use once_cell::sync::Lazy;
 use serde::Deserialize;
+use std::path::PathBuf;
 use std::process::{ExitStatus, Output};
 use tokio::process::Command;
 use tokio_retry::strategy::ExponentialBackoff;
@@ -69,6 +70,10 @@ struct Arguments {
 
     #[clap(long)]
     no_secrets: bool,
+
+    #[clap(long)]
+    /// Skip pre-checking dependencies.
+    skip_dependency_checks: bool,
 }
 
 #[derive(Deserialize, Clone, Default)]
@@ -90,6 +95,10 @@ async fn main() -> anyhow::Result<()> {
 
     let args = Arguments::parse();
     let dry_run = args.dry_run;
+
+    if !args.skip_dependency_checks {
+        pre_check_dependencies(&args).await?;
+    }
 
     let mut secrets: Secrets = Secrets::default();
     if !args.no_secrets && std::fs::metadata(".secrets/secrets.toml").is_ok() {
@@ -228,32 +237,39 @@ async fn main() -> anyhow::Result<()> {
         sync_cmd_ok(&["git", "tag", &format!("v{version}")]).await?;
     }
 
-    let backend_url = sync_cmd_ok(&[
-        "gcloud",
-        "--project",
-        &args.project,
-        "run",
-        "services",
-        "describe",
-        "oort-backend-service",
-        "--format=value(status.url)",
-    ])
-    .await?
-    .stdout_string();
-    unsafe { std::env::set_var("BACKEND_URL", &backend_url); }
+    if args.components.contains(&Component::App) {
+        let backend_url = sync_cmd_ok(&[
+            "gcloud",
+            "--project",
+            &args.project,
+            "run",
+            "services",
+            "describe",
+            "oort-backend-service",
+            "--format=value(status.url)",
+        ])
+        .await?
+        .stdout_string();
+        unsafe {
+            std::env::set_var("BACKEND_URL", &backend_url);
+        }
+    }
 
-    let compiler_url = sync_cmd_ok(&[
-        "gcloud",
-        "--project",
-        &args.project,
-        "run",
-        "services",
-        "describe",
-        "oort-compiler-service",
-        "--format=value(status.url)",
-    ])
-    .await?
-    .stdout_string();
+    let mut compiler_url = String::new();
+    if args.components.contains(&Component::App) || args.components.contains(&Component::Backend) {
+        compiler_url = sync_cmd_ok(&[
+            "gcloud",
+            "--project",
+            &args.project,
+            "run",
+            "services",
+            "describe",
+            "oort-compiler-service",
+            "--format=value(status.url)",
+        ])
+        .await?
+        .stdout_string();
+    }
 
     let mut tasks = tokio::task::JoinSet::new();
 
@@ -723,4 +739,391 @@ fn create_progress_bar(prefix: &'static str) -> ProgressBar {
 
 fn retry_strategy() -> std::iter::Take<ExponentialBackoff> {
     ExponentialBackoff::from_millis(1000).take(3)
+}
+
+fn install_hint(bin: &str) -> &'static str {
+    match bin {
+        "trunk" => " (install with: cargo install trunk)",
+        "fnm" => " (install with: cargo install fnm)",
+        "cargo-workspaces" => " (install with: cargo install cargo-workspaces)",
+        "docker" => " (install Docker: https://docs.docker.com/engine/install/)",
+        "gcloud" => " (install Google Cloud SDK: https://cloud.google.com/sdk/docs/install)",
+        "npm" | "npx" => " (install Node.js / npm: https://nodejs.org/)",
+        _ => "",
+    }
+}
+
+async fn check_command_exists(bin: &'static str, arg: &'static str) -> Result<(), String> {
+    match Command::new(bin).arg(arg).output().await {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) => Err(format!(
+            "'{bin}' is installed but '{bin} {arg}' exited with status {}",
+            output.status
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(format!("'{bin}' was not found in PATH{}", install_hint(bin)))
+        }
+        Err(e) => Err(format!("failed to execute '{bin}': {e}")),
+    }
+}
+
+async fn check_cargo_workspaces() -> Result<(), String> {
+    match Command::new("cargo")
+        .args(["workspaces", "--version"])
+        .output()
+        .await
+    {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.contains("no such subcommand") {
+                Err("'cargo-workspaces' is not installed (install with: cargo install cargo-workspaces)".to_string())
+            } else {
+                Err(format!("'cargo workspaces --version' failed: {}", stderr.trim()))
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err("'cargo' was not found in PATH".to_string())
+        }
+        Err(e) => Err(format!("failed to execute 'cargo workspaces': {e}")),
+    }
+}
+
+async fn check_fnm_and_node() -> Result<(), String> {
+    match Command::new("fnm").arg("--version").output().await {
+        Ok(output) if output.status.success() => (),
+        Ok(output) => return Err(format!("'fnm --version' failed with status {}", output.status)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!("'fnm' was not found in PATH{}", install_hint("fnm")));
+        }
+        Err(e) => return Err(format!("failed to execute 'fnm': {e}")),
+    }
+
+    if let Ok(required_version) = std::fs::read_to_string("firebase/.node-version") {
+        let required_version = required_version.trim();
+        if !required_version.is_empty() {
+            let list_output = Command::new("fnm")
+                .arg("list")
+                .output()
+                .await
+                .map_err(|e| format!("failed to run 'fnm list': {e}"))?;
+            let list_str = String::from_utf8_lossy(&list_output.stdout);
+            if !list_str.contains(required_version) {
+                return Err(format!(
+                    "Node version '{required_version}' (specified in firebase/.node-version) is not installed in fnm (run `fnm install {required_version}`)"
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn check_wasm_target() -> Result<(), String> {
+    if let Ok(output) = Command::new("rustup")
+        .args(["target", "list", "--installed"])
+        .output()
+        .await
+    {
+        if output.status.success() {
+            let targets = String::from_utf8_lossy(&output.stdout);
+            if !targets.lines().any(|l| l.trim() == "wasm32-unknown-unknown") {
+                return Err("Rust target 'wasm32-unknown-unknown' is not installed (run `rustup target add wasm32-unknown-unknown`)".to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn has_docker_config_auth() -> bool {
+    let config_path = std::env::var("DOCKER_CONFIG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            let home = std::env::var("HOME").unwrap_or_default();
+            PathBuf::from(home).join(".docker")
+        })
+        .join("config.json");
+
+    if let Ok(content) = std::fs::read_to_string(&config_path) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
+            let has_auths = val
+                .get("auths")
+                .and_then(|v| v.as_object())
+                .is_some_and(|o| !o.is_empty());
+            let has_cred_helpers = val
+                .get("credHelpers")
+                .and_then(|v| v.as_object())
+                .is_some_and(|o| !o.is_empty());
+            let has_creds_store = val
+                .get("credsStore")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty());
+            return has_auths || has_cred_helpers || has_creds_store;
+        }
+    }
+    false
+}
+
+async fn check_docker() -> Result<(), String> {
+    match Command::new("docker").arg("--version").output().await {
+        Ok(output) if output.status.success() => (),
+        Ok(output) => return Err(format!("'docker --version' failed with status {}", output.status)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!("'docker' was not found in PATH{}", install_hint("docker")));
+        }
+        Err(e) => return Err(format!("failed to execute 'docker': {e}")),
+    }
+
+    let info_output = match Command::new("docker").arg("info").output().await {
+        Ok(output) => output,
+        Err(e) => return Err(format!("failed to execute 'docker info': {e}")),
+    };
+
+    if !info_output.status.success() {
+        return Err(
+            "Docker daemon is not running or current user does not have permission (run `docker info` to troubleshoot)"
+                .to_string(),
+        );
+    }
+
+    let info_stdout = String::from_utf8_lossy(&info_output.stdout);
+    let username_found = info_stdout
+        .lines()
+        .any(|line| line.trim().starts_with("Username:"));
+
+    if !username_found && !has_docker_config_auth() {
+        return Err("docker is not logged in (run `docker login`)".to_string());
+    }
+
+    Ok(())
+}
+
+async fn check_docker_registry(registry: String) -> Result<(), String> {
+    let config_path = std::env::var("DOCKER_CONFIG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            let home = std::env::var("HOME").unwrap_or_default();
+            PathBuf::from(home).join(".docker")
+        })
+        .join("config.json");
+
+    let content = match std::fs::read_to_string(&config_path) {
+        Ok(c) => c,
+        Err(_) => {
+            return Err(format!(
+                "docker is not logged in to '{registry}' (run `gcloud auth configure-docker {registry}`)"
+            ));
+        }
+    };
+
+    let val: serde_json::Value = match serde_json::from_str(&content) {
+        Ok(v) => v,
+        Err(_) => {
+            return Err(format!(
+                "docker config '{:?}' is invalid JSON (run `gcloud auth configure-docker {registry}`)",
+                config_path
+            ));
+        }
+    };
+
+    // 1. Check direct auths in config.json
+    if let Some(auths) = val.get("auths").and_then(|v| v.as_object()) {
+        if auths.keys().any(|k| {
+            k == &registry
+                || k == &format!("https://{registry}")
+                || k.strip_prefix("https://").is_some_and(|rest| rest.starts_with(&registry))
+        }) {
+            return Ok(());
+        }
+    }
+
+    // 2. Check credHelpers (e.g. gcloud)
+    if let Some(helpers) = val.get("credHelpers").and_then(|v| v.as_object()) {
+        let helper = helpers.iter().find_map(|(k, v)| {
+            if k == &registry
+                || k == &format!("https://{registry}")
+                || k.strip_prefix("https://").is_some_and(|rest| rest.starts_with(&registry))
+            {
+                v.as_str()
+            } else {
+                None
+            }
+        });
+
+        if let Some(helper_name) = helper {
+            let helper_bin = format!("docker-credential-{helper_name}");
+            let mut cmd = Command::new(&helper_bin);
+            cmd.arg("get");
+            cmd.stdin(std::process::Stdio::piped());
+            cmd.stdout(std::process::Stdio::piped());
+            cmd.stderr(std::process::Stdio::piped());
+
+            let mut child = match cmd.spawn() {
+                Ok(child) => child,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(format!(
+                        "docker credential helper '{helper_bin}' for registry '{registry}' was not found in PATH"
+                    ));
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "failed to spawn docker credential helper '{helper_bin}': {e}"
+                    ));
+                }
+            };
+
+            use tokio::io::AsyncWriteExt;
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(format!("https://{registry}\n").as_bytes()).await;
+            }
+
+            let output = child
+                .wait_with_output()
+                .await
+                .map_err(|e| format!("failed to wait on '{helper_bin}': {e}"))?;
+
+            if output.status.success() {
+                if let Ok(res) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
+                    if res.get("Secret").and_then(|s| s.as_str()).is_some_and(|s| !s.is_empty()) {
+                        return Ok(());
+                    }
+                }
+            }
+
+            return Err(format!(
+                "docker credential helper '{helper_bin}' failed for '{registry}' (check `gcloud auth login` or re-run `gcloud auth configure-docker {registry}`)"
+            ));
+        }
+    }
+
+    // 3. Check global credsStore
+    if let Some(store) = val.get("credsStore").and_then(|v| v.as_str()) {
+        let helper_bin = format!("docker-credential-{store}");
+        let mut cmd = Command::new(&helper_bin);
+        cmd.arg("get");
+        cmd.stdin(std::process::Stdio::piped());
+        cmd.stdout(std::process::Stdio::piped());
+        cmd.stderr(std::process::Stdio::piped());
+
+        if let Ok(mut child) = cmd.spawn() {
+            use tokio::io::AsyncWriteExt;
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(format!("https://{registry}\n").as_bytes()).await;
+            }
+            if let Ok(output) = child.wait_with_output().await {
+                if output.status.success() {
+                    if let Ok(res) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
+                        if res.get("Secret").and_then(|s| s.as_str()).is_some_and(|s| !s.is_empty()) {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Err(format!(
+        "docker is not logged in to '{registry}' (run `gcloud auth configure-docker {registry}`)"
+    ))
+}
+
+async fn check_gcloud() -> Result<(), String> {
+    match Command::new("gcloud").arg("--version").output().await {
+        Ok(output) if output.status.success() => (),
+        Ok(output) => return Err(format!("'gcloud --version' failed with status {}", output.status)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!("'gcloud' was not found in PATH{}", install_hint("gcloud")));
+        }
+        Err(e) => return Err(format!("failed to execute 'gcloud': {e}")),
+    }
+
+    let auth_output = Command::new("gcloud")
+        .args(["auth", "list", "--filter=status:ACTIVE", "--format=value(account)"])
+        .output()
+        .await
+        .map_err(|e| format!("failed to check gcloud auth list: {e}"))?;
+
+    let account = String::from_utf8_lossy(&auth_output.stdout).trim().to_string();
+    if !auth_output.status.success() || account.is_empty() {
+        return Err("gcloud is not logged in (run `gcloud auth login`)".to_string());
+    }
+
+    let token_output = Command::new("gcloud")
+        .args(["auth", "print-access-token"])
+        .output()
+        .await
+        .map_err(|e| format!("failed to verify gcloud token: {e}"))?;
+
+    if !token_output.status.success() {
+        return Err(format!(
+            "gcloud credentials for active account '{account}' are invalid or expired (run `gcloud auth login`)"
+        ));
+    }
+
+    Ok(())
+}
+
+async fn pre_check_dependencies(args: &Arguments) -> Result<()> {
+    log::info!("Pre-checking dependencies...");
+    let mut tasks = tokio::task::JoinSet::new();
+
+    let check_app = args.components.contains(&Component::App);
+    let check_backend = args.components.contains(&Component::Backend);
+    let check_compiler = args.components.contains(&Component::Compiler);
+    let bump_version = !args.skip_version_bump;
+
+    // Common tools
+    tasks.spawn(async { check_command_exists("git", "--version").await });
+    tasks.spawn(async { check_command_exists("cargo", "--version").await });
+    tasks.spawn(async { check_command_exists("nice", "--version").await });
+
+    // Version bump tools
+    if bump_version {
+        tasks.spawn(async { check_cargo_workspaces().await });
+        tasks.spawn(async { check_command_exists("sed", "--version").await });
+    }
+
+    // App dependencies
+    if check_app {
+        tasks.spawn(async { check_command_exists("trunk", "--version").await });
+        tasks.spawn(async { check_fnm_and_node().await });
+        tasks.spawn(async { check_command_exists("npm", "--version").await });
+        tasks.spawn(async { check_command_exists("npx", "--version").await });
+        tasks.spawn(async { check_command_exists("du", "--version").await });
+        tasks.spawn(async { check_wasm_target().await });
+    }
+
+    // Docker dependencies (Backend and Compiler)
+    if check_backend || check_compiler {
+        tasks.spawn(async { check_docker().await });
+        tasks.spawn(async { check_docker_registry(format!("{REGION}-docker.pkg.dev")).await });
+    }
+
+    // Google Cloud dependencies (App, Backend, Compiler)
+    if check_app || check_backend || check_compiler {
+        tasks.spawn(async { check_gcloud().await });
+    }
+
+    let mut errors = Vec::new();
+    while let Some(res) = tasks.join_next().await {
+        match res {
+            Ok(Err(e)) => errors.push(e),
+            Err(e) => errors.push(format!("check task failed: {e}")),
+            Ok(Ok(())) => (),
+        }
+    }
+
+    if !errors.is_empty() {
+        errors.sort();
+        for err in &errors {
+            log::error!("Dependency check failed: {err}");
+        }
+        bail!(
+            "Missing dependencies or authentication:\n  - {}\nPlease resolve the issues above or pass --skip-dependency-checks to bypass.",
+            errors.join("\n  - ")
+        );
+    }
+
+    log::info!("All dependency pre-checks passed");
+    Ok(())
 }
