@@ -1128,6 +1128,59 @@ async fn check_firebase() -> Result<(), String> {
     )
 }
 
+async fn check_cargo_publish() -> Result<(), String> {
+    if std::env::var("CARGO_REGISTRY_TOKEN").is_ok_and(|t| !t.trim().is_empty()) {
+        return Ok(());
+    }
+
+    let cargo_home = std::env::var("CARGO_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            let home = std::env::var("HOME").unwrap_or_default();
+            PathBuf::from(home).join(".cargo")
+        });
+
+    let config_files = [
+        cargo_home.join("credentials.toml"),
+        cargo_home.join("credentials"),
+        cargo_home.join("config.toml"),
+        cargo_home.join("config"),
+        PathBuf::from(".cargo/config.toml"),
+        PathBuf::from(".cargo/config"),
+    ];
+
+    for path in &config_files {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            if let Ok(table) = toml::from_str::<toml::Table>(&content) {
+                // Check [registry] token = "..."
+                if table
+                    .get("registry")
+                    .and_then(|r| r.get("token"))
+                    .and_then(|t| t.as_str())
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    return Ok(());
+                }
+                // Check [registries.crates-io] token = "..."
+                if table
+                    .get("registries")
+                    .and_then(|r| r.get("crates-io"))
+                    .and_then(|c| c.get("token"))
+                    .and_then(|t| t.as_str())
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    Err(
+        "cargo is not logged in to crates.io (run `cargo login` or set CARGO_REGISTRY_TOKEN)"
+            .to_string(),
+    )
+}
+
 async fn pre_check_dependencies(args: &Arguments) -> Result<()> {
     log::info!("Pre-checking dependencies...");
     let mut tasks = tokio::task::JoinSet::new();
@@ -1168,6 +1221,11 @@ async fn pre_check_dependencies(args: &Arguments) -> Result<()> {
     // Google Cloud dependencies (App, Backend, Compiler)
     if check_app || check_backend || check_compiler {
         tasks.spawn(async { check_gcloud().await });
+    }
+
+    // Doc / crates.io dependencies
+    if args.components.contains(&Component::Doc) && bump_version {
+        tasks.spawn(async { check_cargo_publish().await });
     }
 
     let mut errors = Vec::new();
