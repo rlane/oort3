@@ -878,7 +878,7 @@ impl<'a: 'b, 'b> ShipAccessorMut<'a> {
         let team = self.data().team;
         let p =
             self.body().position().translation.vector - self.body().linvel() * PHYSICS_TICK_LENGTH;
-        let mut rng = new_rng(0);
+        let mut rng = new_rng(self.simulation.seed() ^ self.simulation.tick());
         for _ in 0..warhead.count {
             let color = vector![rng.random_range(0.7..1.0), 0.5, 0.5, rng.random_range(0.5..1.0)];
             let rot = self.body().rotation()

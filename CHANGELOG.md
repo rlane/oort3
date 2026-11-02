@@ -1,3 +1,5 @@
+- Seed ship explosion RNG from simulation seed and tick.
+
 ### 0.88.0 - 2026-11-01
 
 - Fixed tournament ranking distortion with incremental caching by switching to Glicko-2 rating periods.

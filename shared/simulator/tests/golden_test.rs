@@ -17,5 +17,5 @@ fn run(scenario_name: &str) -> u64 {
 
 #[test]
 fn test_frigate_vs_cruiser() {
-    assert_eq!(run("frigate_vs_cruiser"), 16374643421659675871);
+    assert_eq!(run("frigate_vs_cruiser"), 2252170192086145151);
 }
