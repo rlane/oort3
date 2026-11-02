@@ -314,14 +314,17 @@ async fn main() -> anyhow::Result<()> {
                 if std::fs::metadata("frontend/app/dist").is_ok() {
                     std::fs::remove_dir_all("frontend/app/dist")?;
                 }
-                sync_cmd_ok(&[
-                    "trunk",
-                    "build",
-                    "--release",
-                    "--dist",
-                    "frontend/app/dist",
-                    "frontend/app/index.html",
-                ])
+                sync_cmd_in_dir_ok(
+                    "frontend/app",
+                    &[
+                        "trunk",
+                        "build",
+                        "--release",
+                        "--dist",
+                        "dist",
+                        "index.html",
+                    ],
+                )
                 .await?;
 
                 let du_output = sync_cmd_ok(&["du", "-sh", "frontend/app/dist"])
@@ -719,6 +722,41 @@ async fn sync_cmd_ok(argv: &[&str]) -> Result<Output> {
             output.stderr_string(),
         );
         bail!("Command {:?} failed", argv);
+    }
+    Ok(output)
+}
+
+async fn sync_cmd_in_dir(dir: &str, argv: &[&str]) -> Result<Output> {
+    PROGRESS.suspend(|| log::info!("Executing {:?} in {:?}", shell_words::join(argv), dir));
+    let mut cmd = Command::new("nice");
+    cmd.kill_on_drop(true);
+    cmd.args(argv);
+    cmd.current_dir(dir);
+    let result = cmd.output().await;
+    if let Ok(output) = &result {
+        if log::log_enabled!(log::Level::Debug) {
+            if !output.stdout.is_empty() {
+                PROGRESS.suspend(|| log::debug!("stdout:\n{}", output.stdout_string()));
+            }
+            if !output.stderr.is_empty() {
+                PROGRESS.suspend(|| log::debug!("stderr:\n{}", output.stderr_string()));
+            }
+        }
+    }
+    result.map_err(anyhow::Error::msg)
+}
+
+async fn sync_cmd_in_dir_ok(dir: &str, argv: &[&str]) -> Result<Output> {
+    let output = sync_cmd_in_dir(dir, argv).await?;
+    if !output.status.success() {
+        log::error!(
+            "Command {:?} in {:?} failed with status {}.\nstderr:\n{}",
+            argv,
+            dir,
+            output.status,
+            output.stderr_string(),
+        );
+        bail!("Command {:?} in {:?} failed", argv, dir);
     }
     Ok(output)
 }
