@@ -1,3 +1,5 @@
+### 0.88.0 - 2026-11-01
+
 - Fixed tournament ranking distortion with incremental caching by switching to Glicko-2 rating periods.
 
 ### 0.87.0 - 2026-07-26
