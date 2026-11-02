@@ -1101,6 +1101,33 @@ async fn check_gcloud() -> Result<(), String> {
     Ok(())
 }
 
+async fn check_firebase() -> Result<(), String> {
+    let output = Command::new("sh")
+        .args([
+            "-c",
+            r#"cd firebase && eval "$(fnm env)" && fnm use && npx firebase login:list"#,
+        ])
+        .output()
+        .await;
+
+    if let Ok(output) = output {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let combined = format!("{stdout}\n{stderr}");
+        if output.status.success()
+            && !combined.contains("No authorized accounts")
+            && (combined.contains("Logged in as") || combined.contains('@'))
+        {
+            return Ok(());
+        }
+    }
+
+    Err(
+        "firebase is not logged in (run `cd firebase && eval \"$(fnm env)\" && fnm use && npx firebase login`)"
+            .to_string(),
+    )
+}
+
 async fn pre_check_dependencies(args: &Arguments) -> Result<()> {
     log::info!("Pre-checking dependencies...");
     let mut tasks = tokio::task::JoinSet::new();
@@ -1129,6 +1156,7 @@ async fn pre_check_dependencies(args: &Arguments) -> Result<()> {
         tasks.spawn(async { check_command_exists("npx", "--version").await });
         tasks.spawn(async { check_command_exists("du", "--version").await });
         tasks.spawn(async { check_wasm_target().await });
+        tasks.spawn(async { check_firebase().await });
     }
 
     // Docker dependencies (Backend and Compiler)
