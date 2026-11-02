@@ -1,3 +1,5 @@
+### 0.89.0 - 2026-11-01
+
 - Seed ship explosion RNG from simulation seed and tick.
 
 ### 0.88.0 - 2026-11-01
