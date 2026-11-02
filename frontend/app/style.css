@@ -101,6 +101,7 @@ body {
   color: #dddddd;
   font-family: "Share Tech Mono", monospace;
   font-size: 24px;
+  pointer-events: none;
 }
 
 .slider {
@@ -120,6 +121,7 @@ body {
   position: absolute;
   font-family: "Share Tech Mono", monospace;
   font-size: 24px;
+  pointer-events: none;
 }
 
 .picked pre {

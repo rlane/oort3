@@ -1,3 +1,5 @@
+- Prevent debug and status text overlays from capturing mouse clicks and scroll wheel events.
+
 ### 0.89.0 - 2026-11-01
 
 - Seed ship explosion RNG from simulation seed and tick.
