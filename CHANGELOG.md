@@ -1,4 +1,5 @@
 - Prevent debug and status text overlays from capturing mouse clicks and scroll wheel events.
+- Fix corrupted builtin AI tarball.
 
 ### 0.89.0 - 2026-11-01
 
