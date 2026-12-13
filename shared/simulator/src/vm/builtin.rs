@@ -4,7 +4,7 @@ use std::io::Read;
 use tar::Archive;
 
 fn builtin_ai_data() -> &'static [u8] {
-    include_bytes!("../../../../target/builtin-ai.tar.gz")
+    oort_builtin_ai::ARCHIVE
 }
 
 pub fn load_source(name: &str) -> Result<Code, String> {
@@ -37,4 +37,22 @@ pub fn load_compiled(name: &str) -> Result<Code, String> {
     }
 
     Err(format!("Unknown builtin script {name:?}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_archive_integrity() {
+        let mut a = Archive::new(Decoder::new(builtin_ai_data()).unwrap());
+        let mut count = 0;
+        for file in a.entries().unwrap() {
+            let mut file = file.unwrap();
+            let mut data = Vec::new();
+            file.read_to_end(&mut data).unwrap();
+            count += 1;
+        }
+        assert!(count > 0);
+    }
 }

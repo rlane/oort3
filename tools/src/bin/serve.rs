@@ -114,7 +114,6 @@ fn main() -> Result<()> {
             "dist-debug",
             "index.html",
             "--watch=..",
-            "--watch=../../target/builtin-ai.tar.gz",
             "--watch=../../shared",
             "--ignore=dist-debug",
             if args.release { "--release" } else { "" },

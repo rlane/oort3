@@ -3,6 +3,7 @@ use glob::glob;
 use libflate::gzip::{EncodeOptions, Encoder, HeaderBuilder};
 use rayon::prelude::*;
 use std::cell::RefCell;
+use std::io::BufWriter;
 use std::path::PathBuf;
 use tar::Header;
 
@@ -23,8 +24,8 @@ fn main() -> Result<()> {
 
     log::info!("current dir: {:?}", std::env::current_dir()?);
     let input = "src";
-    let output = "../../target/builtin-ai.tar.gz";
-    std::fs::create_dir_all("../../target")?;
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").context("OUT_DIR not set")?);
+    let output = out_dir.join("builtin-ai.tar.gz");
 
     let directory_paths = glob(&format!("{input}/**/*"))?
         .map(|x| x.unwrap())
@@ -60,7 +61,7 @@ fn main() -> Result<()> {
         )
         .collect();
 
-    let writer = std::fs::File::create(output)?;
+    let writer = BufWriter::new(std::fs::File::create(&output)?);
     let header = HeaderBuilder::new().modification_time(0).finish();
     let options = EncodeOptions::new().header(header);
     let encoder = Encoder::with_options(writer, options).unwrap();
@@ -89,7 +90,7 @@ fn main() -> Result<()> {
     }
 
     let encoder = ar.into_inner()?;
-    encoder.finish();
+    encoder.finish().into_result()?;
 
     Ok(())
 }
